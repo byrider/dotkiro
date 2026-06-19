@@ -6,10 +6,13 @@ import { mkdir, readdir, copyFile, rm, readFile, writeFile, rmdir } from "node:f
 import { join, dirname, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import { updateDotkirorc } from "./config.js";
+import { updateDotkirorc, resolveTarget } from "./config.js";
+import { resolveVersion } from "./version.js";
+import { syncSource } from "./sync.js";
+import { readManifest as readManifestV2, writeManifest as writeManifestV2, MANIFEST_FILENAME } from "./manifest.js";
 
 const exec = promisify(execFile);
-export const MANIFEST_PATH = ".dotkiro-manifest.json";
+export const MANIFEST_PATH = MANIFEST_FILENAME;
 
 const GITIGNORE_ENTRY = MANIFEST_PATH;
 
@@ -97,19 +100,65 @@ export async function copyDir(srcDir, destDir, label) {
   return { added, updated, unchanged, files };
 }
 
+/**
+ * Read manifest from CWD in the OLD format (backward-compat).
+ * Returns an object like { shared: [...], python: [...] }
+ * Works with both v1 (types-as-object) and v2 (files map) formats on disk.
+ */
 export async function readManifest(cwd) {
   try {
     const content = await readFile(join(cwd, MANIFEST_PATH), "utf-8");
     const data = JSON.parse(content);
-    // support both old flat format and new typed format
-    if (data.types) return data.types;
-    if (data.files) return { shared: data.files };
+
+    // V2 format: has files as object and types as array
+    if (data.files && typeof data.files === "object" && !Array.isArray(data.files) &&
+        Array.isArray(data.types)) {
+      // Convert v2 to old format for backward compat
+      const result = {};
+      // All files go to "shared" by default, type-specific files grouped by type
+      const types = data.types || [];
+
+      // Group files by type based on path patterns
+      for (const [filePath] of Object.entries(data.files)) {
+        let assignedType = "shared";
+        for (const type of types) {
+          if (filePath.includes(`/${type}/`) || filePath.includes(`steering/${type}/`)) {
+            assignedType = type;
+            break;
+          }
+        }
+        if (!result[assignedType]) result[assignedType] = [];
+        result[assignedType].push(filePath);
+      }
+
+      // Ensure all declared types appear even if empty
+      if (Object.keys(result).length === 0 && Object.keys(data.files).length > 0) {
+        result.shared = Object.keys(data.files);
+      }
+
+      return result;
+    }
+
+    // V1 format: { types: { shared: [...], python: [...] } }
+    if (data.types && typeof data.types === "object" && !Array.isArray(data.types)) {
+      return data.types;
+    }
+
+    // Legacy format: { files: [...] }
+    if (data.files && Array.isArray(data.files)) {
+      return { shared: data.files };
+    }
+
     return {};
   } catch {
     return {};
   }
 }
 
+/**
+ * Write manifest in the OLD format (backward-compat).
+ * Writes { types: { shared: [...], python: [...] } }
+ */
 export async function writeManifest(cwd, types) {
   const manifestDir = dirname(join(cwd, MANIFEST_PATH));
   await mkdir(manifestDir, { recursive: true });
@@ -142,9 +191,16 @@ export async function removeFiles(cwd, files) {
 }
 
 export async function init(config) {
-  const { repo, branch, paths, types, gitignore } = config;
+  const { repo, branch, types, gitignore } = config;
 
-  if (!repo) {
+  // Normalize sources: use config.sources if present, otherwise create single source from config.repo
+  const sources = config.sources
+    ? config.sources
+    : repo
+      ? [{ repo, prefix: null, version: config.version || null }]
+      : null;
+
+  if (!sources || sources.length === 0) {
     console.error(
       "No repo configured. Set it via --repo, .dotkirorc, or ~/.config/dotkiro/config.json"
     );
@@ -152,99 +208,115 @@ export async function init(config) {
   }
 
   const cwd = process.cwd();
-  const tmpDir = join(tmpdir(), `cel-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  try {
-    console.log(`Fetching from ${repo} (${branch})...`);
 
-    await exec("git", [
-      "clone",
-      "--depth",
-      "1",
-      "--branch",
-      branch,
-      "--single-branch",
-      repo,
-      tmpDir,
-    ]);
+  // Resolve the target directory (where synced files go)
+  const targetDir = resolveTarget(config);
 
-    let totalAdded = 0;
-    let totalUpdated = 0;
-    let totalUnchanged = 0;
-    const filesByType = {};
+  // Read existing manifest from CWD (manifest always lives at project root)
+  const existingManifest = await readManifestV2(cwd);
 
-    for (const { src, dest, label, type } of paths) {
-      const srcDir = join(tmpDir, src);
-      const destDir = join(cwd, dest);
-      const { added, updated, unchanged, files } = await copyDir(srcDir, destDir, label);
-      totalAdded += added;
-      totalUpdated += updated;
-      totalUnchanged += unchanged;
+  let totalAdded = 0;
+  let totalUpdated = 0;
+  let totalUnchanged = 0;
+  let totalSkipped = 0;
+  let totalRemoved = 0;
+  const allFiles = {};
+  let resolvedVersion = null;
 
-      const relFiles = files.map((f) => relative(cwd, f));
-      if (!filesByType[type]) filesByType[type] = [];
-      filesByType[type].push(...relFiles);
-    }
-
-    // figure out all files from the new sync
-    const allNewFiles = new Set(Object.values(filesByType).flat());
-
-    // read previous manifest and find stale files
-    const previousTypes = await readManifest(cwd);
-    const allPreviousFiles = Object.values(previousTypes).flat();
-    const stale = allPreviousFiles.filter((f) => !allNewFiles.has(f));
-    await removeFiles(cwd, stale);
-
-    // merge: keep types not in this run, overwrite types that are
-    const staleSet = new Set(stale);
-    const mergedTypes = {};
-
-    // carry forward previous types, but strip any stale files from them
-    for (const [type, files] of Object.entries(previousTypes)) {
-      const remaining = files.filter((f) => !staleSet.has(f));
-      if (remaining.length > 0) {
-        mergedTypes[type] = remaining;
+  for (const source of sources) {
+    const tmpDir = join(tmpdir(), `cel-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    try {
+      // Resolve version for this source
+      const versionConfig = {};
+      if (config.branch && config.branch !== "main") {
+        versionConfig.branch = config.branch;
+      } else if (source.version) {
+        versionConfig.version = source.version;
+      } else {
+        // Use branch from config (which defaults to "main")
+        versionConfig.branch = config.branch || "main";
       }
-    }
 
-    // overwrite types that were in this run's scope
-    for (const type of Object.keys(filesByType)) {
-      mergedTypes[type] = filesByType[type];
-    }
+      const { ref, version } = await resolveVersion(source.repo, versionConfig);
 
-    // remove types that were requested but had no files (type exists in config but empty in repo)
-    const requestedTypes = new Set(paths.map((p) => p.type));
-    for (const type of requestedTypes) {
-      if (!filesByType[type] || filesByType[type].length === 0) {
-        delete mergedTypes[type];
+      if (version) {
+        resolvedVersion = version;
       }
-    }
 
-    await writeManifest(cwd, mergedTypes);
+      console.log(`Fetching from ${source.repo} (${ref})...`);
 
-    // persist declared types to .dotkirorc so the project manifest is the source of truth
-    const declaredTypes = Object.keys(mergedTypes).filter((t) => t !== "shared");
-    if (declaredTypes.length > 0) {
-      await updateDotkirorc({ addTypes: declaredTypes });
-    } else {
-      await updateDotkirorc({ clearTypes: true });
-    }
+      await exec("git", [
+        "clone",
+        "--depth",
+        "1",
+        "--branch",
+        ref,
+        "--single-branch",
+        source.repo,
+        tmpDir,
+      ]);
 
-    const total = totalAdded + totalUpdated + totalUnchanged;
-    if (total === 0 && stale.length === 0) {
-      console.log("No .md files found in the configured paths.");
-    } else {
-      const parts = [];
-      if (totalAdded > 0) parts.push(`${totalAdded} added`);
-      if (totalUpdated > 0) parts.push(`${totalUpdated} updated`);
-      if (totalUnchanged > 0) parts.push(`${totalUnchanged} unchanged`);
-      if (stale.length > 0) parts.push(`${stale.length} removed`);
-      console.log(`Done. ${parts.join(", ")}.`);
-    }
+      // Use the new syncSource engine
+      const syncResult = await syncSource(tmpDir, targetDir, {
+        prefix: source.prefix || null,
+        types: types || [],
+        manifest: existingManifest,
+        source: source.repo,
+      });
 
-    if (gitignore) {
-      await ensureGitignore(cwd);
+      totalAdded += syncResult.added;
+      totalUpdated += syncResult.updated;
+      totalUnchanged += syncResult.unchanged;
+      totalSkipped += syncResult.skipped;
+      totalRemoved += syncResult.removed;
+
+      // Merge sync result files into allFiles
+      for (const file of syncResult.files) {
+        allFiles[file.path] = {
+          hash: file.hash,
+          source: file.source || source.repo,
+          prefix: file.prefix || source.prefix || null,
+        };
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
     }
-  } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // Build the new manifest (written at CWD, not targetDir)
+  const newManifest = {
+    version: resolvedVersion || existingManifest.version || null,
+    lastChecked: new Date().toISOString(),
+    types: types || [],
+    files: allFiles,
+  };
+
+  // Write the new manifest at project root (CWD)
+  await writeManifestV2(cwd, newManifest);
+
+  // persist declared types to .dotkirorc so the project manifest is the source of truth
+  const declaredTypes = (types || []).filter((t) => t !== "shared");
+  if (declaredTypes.length > 0) {
+    await updateDotkirorc({ addTypes: declaredTypes });
+  } else {
+    await updateDotkirorc({ clearTypes: true });
+  }
+
+  // Print summary
+  const total = totalAdded + totalUpdated + totalUnchanged;
+  if (total === 0 && totalRemoved === 0) {
+    console.log("No files found in the configured paths.");
+  } else {
+    const parts = [];
+    if (totalAdded > 0) parts.push(`${totalAdded} added`);
+    if (totalUpdated > 0) parts.push(`${totalUpdated} updated`);
+    if (totalUnchanged > 0) parts.push(`${totalUnchanged} unchanged`);
+    if (totalSkipped > 0) parts.push(`${totalSkipped} skipped`);
+    if (totalRemoved > 0) parts.push(`${totalRemoved} removed`);
+    console.log(`Done. ${parts.join(", ")}.`);
+  }
+
+  if (gitignore) {
+    await ensureGitignore(cwd);
   }
 }

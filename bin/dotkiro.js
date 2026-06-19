@@ -8,15 +8,18 @@ import { add } from "../src/add.js";
 import { remove } from "../src/remove.js";
 import { status } from "../src/status.js";
 import { update } from "../src/update.js";
+import { check } from "../src/check.js";
 import { loadConfig } from "../src/config.js";
 
-const commands = { init, add, remove, status, update };
+const commands = { init, add, remove, status, update, check };
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
   options: {
     repo: { type: "string" },
     branch: { type: "string" },
+    target: { type: "string" },
+    json: { type: "boolean" },
     gitignore: { type: "boolean" },
     help: { type: "boolean", short: "h" },
   },
@@ -36,10 +39,13 @@ Commands:
   remove [types...] Remove synced files — specify types to remove only those
                     Omit types to remove everything
   status            Show what's currently synced
+  check             Check if newer convention versions are available
 
 Options:
   --repo       Git repo URL
   --branch     Branch to use (default: main)
+  --target     Target directory (default: .kiro/ relative to CWD)
+  --json       Output results as JSON (check command only)
   --gitignore  Add the manifest to .gitignore if not already present
   -h, --help   Show this help message
 
@@ -60,6 +66,8 @@ if (command === "remove") {
   await commands[command]();
 } else if (command === "update") {
   await commands[command](values);
+} else if (command === "check") {
+  await commands[command]({ json: values.json, repo: values.repo, target: values.target });
 } else {
   const config = await loadConfig(values, types);
   await commands[command](config);

@@ -38,7 +38,9 @@ async function setupFixtures() {
   await mkdir(workTree, { recursive: true });
   await mkdir(projectDir, { recursive: true });
 
-  await exec("git", ["init", workTree]);
+  // Use `-b main` so the fixture branch matches the `--branch main` clone the
+  // dotkiro code performs (sandbox git has no init.defaultBranch=main set).
+  await exec("git", ["init", "-b", "main", workTree]);
   await exec("git", ["-C", workTree, "config", "user.email", "test@test.com"]);
   await exec("git", ["-C", workTree, "config", "user.name", "Test"]);
 
@@ -56,6 +58,8 @@ async function setupFixtures() {
 
   await exec("git", ["-C", workTree, "add", "."]);
   await exec("git", ["-C", workTree, "commit", "-m", "v1"]);
+  // Tag a semver release so tag-based version resolution has a tag to discover.
+  await exec("git", ["-C", workTree, "tag", "v1.0.0"]);
   await exec("git", ["clone", "--bare", workTree, bareRepo]);
 }
 

@@ -12,10 +12,13 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { readManifest, MANIFEST_PATH } from "../src/init.js";
+import { readManifest as readManifestV2 } from "../src/manifest.js";
 import { init } from "../src/init.js";
 import { add } from "../src/add.js";
 import { remove } from "../src/remove.js";
 import { status } from "../src/status.js";
+import { update } from "../src/update.js";
+import { resolveVersion } from "../src/version.js";
 import { loadConfig } from "../src/config.js";
 
 const exec = promisify(execFile);
@@ -47,8 +50,11 @@ async function setupFixtures() {
   await mkdir(workTree, { recursive: true });
   await mkdir(projectDir, { recursive: true });
 
-  // init a normal repo, add files, then clone --bare
-  await exec("git", ["init", workTree]);
+  // init a normal repo on the `main` branch, add files, then clone --bare.
+  // Use `-b main` so the fixture branch matches the `--branch main` clone the
+  // dotkiro code performs (the sandbox git has no init.defaultBranch=main set,
+  // so a plain `git init` would create `master`).
+  await exec("git", ["init", "-b", "main", workTree]);
   await exec("git", ["-C", workTree, "config", "user.email", "test@test.com"]);
   await exec("git", ["-C", workTree, "config", "user.name", "Test"]);
 
@@ -69,6 +75,9 @@ async function setupFixtures() {
 
   await exec("git", ["-C", workTree, "add", "."]);
   await exec("git", ["-C", workTree, "commit", "-m", "initial"]);
+  // Tag a semver release so tag-based version resolution (resolveVersion) has
+  // a tag to discover when no explicit branch/version is requested.
+  await exec("git", ["-C", workTree, "tag", "v1.0.0"]);
   await exec("git", ["clone", "--bare", workTree, bareRepo]);
 }
 
@@ -404,5 +413,182 @@ describe(".dotkirorc manifest", () => {
 
     const manifest = await readManifest(projectDir);
     expect(Object.keys(manifest).sort()).toEqual(["cdk", "python", "shared"]);
+  });
+});
+
+
+// ─── new end-to-end flows (v2 manifest, tags, all 5 dirs, stale removal) ─────
+//
+// Task 14.1: exercise the version-aware, multi-directory sync engine end to end
+// using a dedicated fixture that contains all five convention directories
+// (steering, skills, agents, prompts, hooks) and multiple semver tags.
+
+let v2BareRepo;
+let v2WorkTree;
+
+/**
+ * Build a tagged fixture repo under the shared testDir.
+ *   - main branch contains all 5 convention dirs plus an "extra" file
+ *   - tag v1.0.0 → base set of files (no extra)
+ *   - tag v1.1.0 → base + extra file
+ * Returns the bare repo path.
+ */
+async function setupTaggedFixture() {
+  v2WorkTree = join(testDir, "v2-work");
+  v2BareRepo = join(testDir, "v2-remote.git");
+
+  await mkdir(v2WorkTree, { recursive: true });
+  await exec("git", ["init", "-b", "main", v2WorkTree]);
+  await exec("git", ["-C", v2WorkTree, "config", "user.email", "test@test.com"]);
+  await exec("git", ["-C", v2WorkTree, "config", "user.name", "Test"]);
+
+  // Base files covering all five convention directories. Note: agents files are
+  // non-markdown (.json) to verify byte-for-byte copy of arbitrary extensions.
+  const baseFiles = {
+    "steering/code-style.md": "# Code Style v1",
+    "skills/review/SKILL.md": "# Review Skill v1",
+    "agents/reviewer.json": JSON.stringify({ name: "reviewer", v: 1 }),
+    "prompts/summarize.md": "# Summarize prompt v1",
+    "hooks/pre-commit.md": "# Pre-commit hook v1",
+  };
+
+  for (const [relPath, content] of Object.entries(baseFiles)) {
+    const full = join(v2WorkTree, relPath);
+    await mkdir(join(full, ".."), { recursive: true });
+    await writeFile(full, content);
+  }
+
+  await exec("git", ["-C", v2WorkTree, "add", "."]);
+  await exec("git", ["-C", v2WorkTree, "commit", "-m", "v1.0.0 release"]);
+  await exec("git", ["-C", v2WorkTree, "tag", "v1.0.0"]);
+
+  // Add an extra file for the v1.1.0 release
+  const extra = join(v2WorkTree, "steering/extra.md");
+  await writeFile(extra, "# Extra steering added in 1.1.0");
+  await exec("git", ["-C", v2WorkTree, "add", "."]);
+  await exec("git", ["-C", v2WorkTree, "commit", "-m", "v1.1.0 release"]);
+  await exec("git", ["-C", v2WorkTree, "tag", "v1.1.0"]);
+
+  await exec("git", ["clone", "--bare", v2WorkTree, v2BareRepo]);
+  return v2BareRepo;
+}
+
+describe("v2 end-to-end flows", () => {
+  beforeEach(async () => {
+    await setupTaggedFixture();
+    // point the project config at the tagged fixture
+    await writeFile(
+      join(projectDir, ".dotkirorc"),
+      JSON.stringify({ repo: v2BareRepo }) + "\n"
+    );
+  });
+
+  it("full init cycle writes the new manifest schema (version, lastChecked, types, files)", async () => {
+    const before = Date.now();
+    // Explicit version drives tag-based resolution and version recording.
+    const config = await loadConfig({ repo: v2BareRepo, branch: "main", version: "1.1.0" }, []);
+    await init(config);
+
+    const manifest = await readManifestV2(projectDir);
+
+    // schema shape
+    expect(manifest).toHaveProperty("version");
+    expect(manifest).toHaveProperty("lastChecked");
+    expect(manifest).toHaveProperty("types");
+    expect(manifest).toHaveProperty("files");
+    expect(Array.isArray(manifest.types)).toBe(true);
+    expect(typeof manifest.files).toBe("object");
+
+    // version recorded from the resolved tag
+    expect(manifest.version).toBe("1.1.0");
+
+    // lastChecked is a valid, recent ISO timestamp
+    const ts = Date.parse(manifest.lastChecked);
+    expect(Number.isNaN(ts)).toBe(false);
+    expect(ts).toBeGreaterThanOrEqual(before - 1000);
+
+    // files map records hashes for synced files
+    const paths = Object.keys(manifest.files);
+    expect(paths.length).toBeGreaterThan(0);
+    for (const rec of Object.values(manifest.files)) {
+      expect(rec).toHaveProperty("hash");
+      expect(typeof rec.hash).toBe("string");
+    }
+  });
+
+  it("resolveVersion picks the latest semver tag and init records it", async () => {
+    // Direct resolution: latest stable tag wins
+    const resolved = await resolveVersion(v2BareRepo, {});
+    expect(resolved.version).toBe("1.1.0");
+    expect(resolved.ref).toBe("v1.1.0");
+
+    // Pinning to the older tag clones that revision and records it
+    const configOld = await loadConfig({ repo: v2BareRepo, branch: "main", version: "1.0.0" }, []);
+    await init(configOld);
+
+    const manifestOld = await readManifestV2(projectDir);
+    expect(manifestOld.version).toBe("1.0.0");
+    // the extra file only exists in v1.1.0, so pinning to v1.0.0 must NOT sync it
+    expect(await fileExists(join(projectDir, ".kiro/steering/extra.md"))).toBe(false);
+
+    // Re-init pinned to the newer tag brings the extra file in and updates version
+    const configNew = await loadConfig({ repo: v2BareRepo, branch: "main", version: "1.1.0" }, []);
+    await init(configNew);
+
+    const manifestNew = await readManifestV2(projectDir);
+    expect(manifestNew.version).toBe("1.1.0");
+    expect(await fileExists(join(projectDir, ".kiro/steering/extra.md"))).toBe(true);
+  });
+
+  it("syncs all five convention directories (steering, skills, agents, prompts, hooks)", async () => {
+    const config = await loadConfig({ repo: v2BareRepo, branch: "main" }, []);
+    await init(config);
+
+    expect(await fileExists(join(projectDir, ".kiro/steering/code-style.md"))).toBe(true);
+    expect(await fileExists(join(projectDir, ".kiro/skills/review/SKILL.md"))).toBe(true);
+    expect(await fileExists(join(projectDir, ".kiro/agents/reviewer.json"))).toBe(true);
+    expect(await fileExists(join(projectDir, ".kiro/prompts/summarize.md"))).toBe(true);
+    expect(await fileExists(join(projectDir, ".kiro/hooks/pre-commit.md"))).toBe(true);
+
+    // agents .json must be copied byte-for-byte
+    const agentContent = await readFile(join(projectDir, ".kiro/agents/reviewer.json"), "utf-8");
+    expect(JSON.parse(agentContent)).toEqual({ name: "reviewer", v: 1 });
+
+    // manifest tracks files across all five directories
+    const manifest = await readManifestV2(projectDir);
+    const paths = Object.keys(manifest.files);
+    expect(paths.some((p) => p.startsWith("steering/"))).toBe(true);
+    expect(paths.some((p) => p.startsWith("skills/"))).toBe(true);
+    expect(paths.some((p) => p.startsWith("agents/"))).toBe(true);
+    expect(paths.some((p) => p.startsWith("prompts/"))).toBe(true);
+    expect(paths.some((p) => p.startsWith("hooks/"))).toBe(true);
+  });
+
+  it("removes stale files on update when they disappear from the remote", async () => {
+    // initial sync from main (includes the extra file)
+    const config = await loadConfig({ repo: v2BareRepo, branch: "main" }, []);
+    await init(config);
+    expect(await fileExists(join(projectDir, ".kiro/steering/extra.md"))).toBe(true);
+    expect(await fileExists(join(projectDir, ".kiro/prompts/summarize.md"))).toBe(true);
+
+    // delete two files from the remote main branch and push
+    await rm(join(v2WorkTree, "steering/extra.md"));
+    await rm(join(v2WorkTree, "prompts/summarize.md"));
+    await exec("git", ["-C", v2WorkTree, "add", "-A"]);
+    await exec("git", ["-C", v2WorkTree, "commit", "-m", "drop extra + summarize"]);
+    await exec("git", ["-C", v2WorkTree, "push", v2BareRepo, "main"]);
+
+    // update re-syncs and should prune stale files
+    await update({ branch: "main" });
+
+    expect(await fileExists(join(projectDir, ".kiro/steering/extra.md"))).toBe(false);
+    expect(await fileExists(join(projectDir, ".kiro/prompts/summarize.md"))).toBe(false);
+    // unrelated files remain
+    expect(await fileExists(join(projectDir, ".kiro/steering/code-style.md"))).toBe(true);
+
+    const manifest = await readManifestV2(projectDir);
+    const paths = Object.keys(manifest.files);
+    expect(paths).not.toContain("steering/extra.md");
+    expect(paths).not.toContain("prompts/summarize.md");
   });
 });
