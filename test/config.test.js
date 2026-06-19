@@ -6,29 +6,33 @@ import fc from "fast-check";
 import { mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { buildPaths, loadConfig, updateDotkirorc } from "../src/config.js";
+import { buildPaths, loadConfig, updateDotkirorc, resolveTarget } from "../src/config.js";
 
 // ─── buildPaths ─────────────────────────────────────────────────────────────
 
 describe("buildPaths", () => {
-  it("returns shared steering + skills when no types given", () => {
+  it("returns shared paths for all 5 directories when no types given", () => {
     const paths = buildPaths([]);
     expect(paths).toEqual([
       { src: "steering", dest: ".kiro/steering", label: "Steering (shared)", type: "shared" },
       { src: "skills", dest: ".kiro/skills", label: "Skills (shared)", type: "shared" },
+      { src: "agents", dest: ".kiro/agents", label: "Agents (shared)", type: "shared" },
+      { src: "prompts", dest: ".kiro/prompts", label: "Prompts (shared)", type: "shared" },
+      { src: "hooks", dest: ".kiro/hooks", label: "Hooks (shared)", type: "shared" },
     ]);
   });
 
   it("adds type-specific paths for each type", () => {
     const paths = buildPaths(["python"]);
-    expect(paths).toHaveLength(4);
-    expect(paths[2]).toEqual({
+    // 5 shared + 5 per type = 10
+    expect(paths).toHaveLength(10);
+    expect(paths[5]).toEqual({
       src: "python/steering",
       dest: ".kiro/steering/python",
       label: "Steering (python)",
       type: "python",
     });
-    expect(paths[3]).toEqual({
+    expect(paths[6]).toEqual({
       src: "python/skills",
       dest: ".kiro/skills",
       label: "Skills (python)",
@@ -38,16 +42,20 @@ describe("buildPaths", () => {
 
   it("handles multiple types", () => {
     const paths = buildPaths(["python", "cdk"]);
-    // 2 shared + 2 per type × 2 types = 6
-    expect(paths).toHaveLength(6);
+    // 5 shared + 5 per type × 2 types = 15
+    expect(paths).toHaveLength(15);
     const types = paths.map((p) => p.type);
-    expect(types).toEqual(["shared", "shared", "python", "python", "cdk", "cdk"]);
+    expect(types).toEqual([
+      "shared", "shared", "shared", "shared", "shared",
+      "python", "python", "python", "python", "python",
+      "cdk", "cdk", "cdk", "cdk", "cdk",
+    ]);
   });
 
   it("skips empty string and 'default' types", () => {
     const paths = buildPaths(["", "default", "python"]);
-    // only shared (2) + python (2)
-    expect(paths).toHaveLength(4);
+    // only shared (5) + python (5)
+    expect(paths).toHaveLength(10);
     expect(paths.every((p) => p.type === "shared" || p.type === "python")).toBe(true);
   });
 
@@ -67,27 +75,27 @@ describe("buildPaths", () => {
 
   // ─── PBT ────────────────────────────────────────────────────────────────
 
-  it("always includes exactly 2 shared paths", () => {
+  it("always includes exactly 5 shared paths", () => {
     fc.assert(
       fc.property(
         fc.array(fc.stringMatching(/^[a-z][a-z0-9-]{0,9}[a-z0-9]$/).filter((s) => s !== "default"), { maxLength: 10 }),
         (types) => {
           const paths = buildPaths(types);
           const shared = paths.filter((p) => p.type === "shared");
-          expect(shared).toHaveLength(2);
+          expect(shared).toHaveLength(5);
         }
       )
     );
   });
 
-  it("adds exactly 2 paths per non-empty, non-default type", () => {
+  it("adds exactly 5 paths per non-empty, non-default type", () => {
     fc.assert(
       fc.property(
         fc.array(fc.stringMatching(/^[a-z][a-z0-9-]{0,9}[a-z0-9]$/).filter((s) => s !== "default"), { maxLength: 10 }),
         (types) => {
           const paths = buildPaths(types);
-          // 2 shared + 2 per valid type
-          expect(paths).toHaveLength(2 + types.length * 2);
+          // 5 shared + 5 per valid type
+          expect(paths).toHaveLength(5 + types.length * 5);
         }
       )
     );
@@ -122,7 +130,7 @@ describe("buildPaths", () => {
         (types) => {
           const paths = buildPaths(types);
           for (const p of paths) {
-            if (p.src.endsWith("/skills")) {
+            if (p.type !== "shared" && p.src.endsWith("/skills")) {
               expect(p.dest).toBe(".kiro/skills");
             }
           }
@@ -147,33 +155,40 @@ describe("loadConfig", () => {
   });
 
   it("uses default branch when nothing overrides", async () => {
-    const config = await loadConfig({}, []);
+    const config = await loadConfig({ repo: "https://example.com/repo.git" }, []);
     expect(config.branch).toBe("main");
   });
 
   it("CLI flags override project config", async () => {
-    const config = await loadConfig({ branch: "develop" }, []);
+    const config = await loadConfig({ branch: "develop", repo: "https://example.com/repo.git" }, []);
     expect(config.branch).toBe("develop");
   });
 
   it("ignores undefined CLI flag values", async () => {
-    const config = await loadConfig({ branch: undefined }, []);
+    const config = await loadConfig({ branch: undefined, repo: "https://example.com/repo.git" }, []);
     expect(config.branch).toBe("main");
   });
 
   it("passes types through to config.types", async () => {
-    const config = await loadConfig({}, ["python", "cdk"]);
+    const config = await loadConfig({ repo: "https://example.com/repo.git" }, ["python", "cdk"]);
     expect(config.types).toEqual(["python", "cdk"]);
   });
 
   it("builds paths from types", async () => {
-    const config = await loadConfig({}, ["python"]);
-    expect(config.paths).toHaveLength(4);
+    const config = await loadConfig({ repo: "https://example.com/repo.git" }, ["python"]);
+    // 5 shared + 5 per type = 10
+    expect(config.paths).toHaveLength(10);
   });
 
   it("defaults types to empty array when none provided", async () => {
-    const config = await loadConfig({}, []);
+    const config = await loadConfig({ repo: "https://example.com/repo.git" }, []);
     expect(config.types).toEqual([]);
+  });
+
+  it("throws when neither repo nor sources is configured", async () => {
+    await expect(loadConfig({}, [])).rejects.toThrow(
+      "a repository source must be configured"
+    );
   });
 });
 
